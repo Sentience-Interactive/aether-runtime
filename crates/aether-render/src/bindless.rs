@@ -965,6 +965,25 @@ impl BindlessSceneGpu {
         material_gpu: &MaterialGpu,
         snapshot: &RenderSceneSnapshot,
     ) -> Result<BindlessSyncStats, RenderError> {
+        let empty_hidden = HashSet::new();
+        self.sync_filtered(device, queue, material_gpu, snapshot, &empty_hidden, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_filtered(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        material_gpu: &MaterialGpu,
+        snapshot: &RenderSceneSnapshot,
+        hidden_entities: &HashSet<RenderEntityId>,
+        ignore_water_volumes: bool,
+    ) -> Result<BindlessSyncStats, RenderError> {
+        let water_volumes: &[RenderWaterVolumeDesc] = if ignore_water_volumes {
+            &[]
+        } else {
+            &snapshot.water_volumes
+        };
         let mut bind_group_dirty = false;
         let max_dim = device.limits().max_texture_dimension_2d;
 
@@ -1054,7 +1073,7 @@ impl BindlessSceneGpu {
         }
 
         // 2. Incremental meshes (+ water volume procedural quads)
-        let water_hash = compute_water_hash(&snapshot.water_volumes);
+        let water_hash = compute_water_hash(water_volumes);
         let mesh_keys: Vec<(u32, u64)> = snapshot
             .meshes
             .iter()
@@ -1102,7 +1121,7 @@ impl BindlessSceneGpu {
             }
 
             // Append water volume surface quads
-            for w in &snapshot.water_volumes {
+            for w in water_volumes {
                 let y = w.bounds_max[1];
                 let x0 = w.bounds_min[0];
                 let x1 = w.bounds_max[0];
@@ -1198,7 +1217,7 @@ impl BindlessSceneGpu {
         let reused_from_free = new_mat_count.min(self.free_material_slots.len());
         let appended_mats = new_mat_count - reused_from_free;
         let needed_mats =
-            self.next_material_slot as usize + appended_mats + snapshot.water_volumes.len();
+            self.next_material_slot as usize + appended_mats + water_volumes.len();
 
         let mut materials_reallocated = false;
         if needed_mats > self.material_capacity as usize {
@@ -1322,16 +1341,16 @@ impl BindlessSceneGpu {
         // Handle synthetic water materials strictly after all regular material slots
         let water_mat_base_slot = self.next_material_slot;
         let new_water_range =
-            water_mat_base_slot..(water_mat_base_slot + snapshot.water_volumes.len() as u32);
+            water_mat_base_slot..(water_mat_base_slot + water_volumes.len() as u32);
         let water_mat_slot_shifted =
-            !snapshot.water_volumes.is_empty() && self.last_water_mat_base != water_mat_base_slot;
+            !water_volumes.is_empty() && self.last_water_mat_base != water_mat_base_slot;
         let old_water_range = self.last_water_mat_range.clone();
-        if !snapshot.water_volumes.is_empty() {
+        if !water_volumes.is_empty() {
             if rebuilt_geometry
                 || materials_reallocated
                 || self.last_water_mat_base != water_mat_base_slot
             {
-                for (wi, w) in snapshot.water_volumes.iter().enumerate() {
+                for (wi, w) in water_volumes.iter().enumerate() {
                     let slot = water_mat_base_slot + wi as u32;
                     let extras = MaterialExtras {
                         ior: w.ior.max(1.0),
@@ -1387,7 +1406,7 @@ impl BindlessSceneGpu {
         }
 
         // 4. Incremental entities
-        let total_entities = snapshot.entities.len() + snapshot.water_volumes.len();
+        let total_entities = snapshot.entities.len() + water_volumes.len();
         if total_entities > self.instance_capacity as usize {
             let new_cap = (total_entities as u32).next_power_of_two().max(256);
             self.instances_buf = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1415,7 +1434,7 @@ impl BindlessSceneGpu {
         }
 
         let same_entity_order = !rebuilt_geometry
-            && snapshot.water_volumes.len() == self.water_count
+            && water_volumes.len() == self.water_count
             && snapshot.entities.len() == self.last_entity_ids.len()
             && snapshot
                 .entities
@@ -1452,11 +1471,12 @@ impl BindlessSceneGpu {
                 let (expected_bv, expected_indices) = mesh_range
                     .as_ref()
                     .map_or((0, 0..0), |m| (m.base_vertex, m.indices.clone()));
+                let eff_visible = ent.visible && !hidden_entities.contains(&ent.id);
                 let draw_changed = self.draws.get(slot_idx).is_none_or(|d| {
                     d.material_slot != mat_slot
                         || d.base_color_slot != mat_base_color_slot
                         || (d.alpha_cutoff - mat_alpha_cutoff).abs() > 1e-6
-                        || d.visible != ent.visible
+                        || d.visible != eff_visible
                         || d.double_sided != mat_double_sided
                         || d.alpha_blend != mat_alpha_blend
                         || d.base_vertex != expected_bv
@@ -1535,7 +1555,7 @@ impl BindlessSceneGpu {
                     d.material_slot = mat_slot;
                     d.base_color_slot = mat_base_color_slot;
                     d.alpha_cutoff = mat_alpha_cutoff;
-                    d.visible = ent.visible;
+                    d.visible = eff_visible;
                     d.double_sided = mat_double_sided;
                     d.alpha_blend = mat_alpha_blend;
                 }
@@ -1545,7 +1565,7 @@ impl BindlessSceneGpu {
                 updated_entities += 1;
             }
             if water_mat_slot_shifted {
-                for (wi, w) in snapshot.water_volumes.iter().enumerate() {
+                for (wi, w) in water_volumes.iter().enumerate() {
                     let slot = (snapshot.entities.len() + wi) as u32;
                     let mat_slot = water_mat_base_slot + wi as u32;
                     if let Some(d) = self.draws.get_mut(slot as usize) {
@@ -1647,6 +1667,7 @@ impl BindlessSceneGpu {
                     } else {
                         (0, 0..0, [0.0; 3], 0.0)
                     };
+                let eff_visible = ent.visible && !hidden_entities.contains(&ent.id);
                 self.draws.push(BindlessDrawItem {
                     entity_id: ent.id,
                     transform: ent.transform,
@@ -1656,7 +1677,7 @@ impl BindlessSceneGpu {
                     material_slot: mat_slot,
                     base_color_slot: mat_base_color_slot,
                     alpha_cutoff: mat_alpha_cutoff,
-                    visible: ent.visible,
+                    visible: eff_visible,
                     double_sided: mat_double_sided,
                     alpha_blend: mat_alpha_blend,
                     bounds_center,
@@ -1670,7 +1691,7 @@ impl BindlessSceneGpu {
             }
 
             // Append water volumes as draws
-            for (wi, w) in snapshot.water_volumes.iter().enumerate() {
+            for (wi, w) in water_volumes.iter().enumerate() {
                 let slot = (snapshot.entities.len() + wi) as u32;
                 let mat_slot = water_mat_base_slot + wi as u32;
                 let ident = glam::Mat4::IDENTITY.to_cols_array_2d();
@@ -1711,7 +1732,7 @@ impl BindlessSceneGpu {
                     });
                 }
             }
-            self.water_count = snapshot.water_volumes.len();
+            self.water_count = water_volumes.len();
 
             if !self.gpu_instances_scratch.is_empty() {
                 queue.write_buffer(

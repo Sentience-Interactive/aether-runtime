@@ -12,6 +12,7 @@ profile-tracy = ["dep:tracy-client"]
 profile-puffin = ["dep:puffin"]
 
 [dependencies]
+aether-scene.workspace = true
 glam.workspace = true
 rayon.workspace = true
 serde.workspace = true

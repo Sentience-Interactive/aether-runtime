@@ -246,7 +246,7 @@ impl<'window> SurfaceRenderer<'window> {
         setup: impl FnOnce(&wgpu::Device, &wgpu::Queue, [u32; 2]) -> Result<([u32; 2], T), RenderError>,
     ) -> Result<(Self, T), RenderError> {
         let (width, height) = (width.max(1), height.max(1));
-        let adapter = instance
+        let adapter = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
@@ -254,16 +254,29 @@ impl<'window> SurfaceRenderer<'window> {
                 apply_limit_buckets: false,
             })
             .await
-            .map_err(|_| RenderError::NoAdapter)?;
+        {
+            Ok(a) => a,
+            Err(_) => instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: true,
+                    apply_limit_buckets: false,
+                })
+                .await
+                .map_err(|_| RenderError::NoAdapter)?,
+        };
         let mut config = surface
             .get_default_config(&adapter, width, height)
             .ok_or(RenderError::Surface("adapter cannot present"))?;
         let caps = surface.get_capabilities(&adapter);
         config.format = caps
             .formats
-            .into_iter()
+            .iter()
+            .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .ok_or(RenderError::Surface("no sRGB surface format"))?;
+            .or_else(|| caps.formats.first().copied())
+            .ok_or(RenderError::Surface("no supported surface format"))?;
         let supported_present_modes = caps.present_modes;
         config.present_mode = negotiate_present_mode(&supported_present_modes, present_mode);
         let (device, queue) = Renderer::request_device(&adapter, ray_traced_shadows, false).await?;
@@ -293,6 +306,35 @@ impl<'window> SurfaceRenderer<'window> {
 
     pub fn format(&self) -> wgpu::TextureFormat {
         self.config.format
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Resize the swapchain surface and underlying GPU renderer in place.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), RenderError> {
+        let width = width.max(1);
+        let height = height.max(1);
+        if self.config.width == width && self.config.height == height {
+            return Ok(());
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.renderer.resize(width, height);
+        self.has_temporal_color = false;
+        self.reset_temporal_history();
+        self.configure()
+    }
+
+    /// Upload an RGBA8 HUD overlay to composite over the presented surface frame.
+    pub fn set_hud_overlay(&mut self, width: u32, height: u32, rgba: &[u8]) {
+        self.renderer.set_hud_overlay(width, height, rgba);
+    }
+
+    /// Clear any active HUD overlay.
+    pub fn clear_hud_overlay(&mut self) {
+        self.renderer.clear_hud_overlay();
     }
 
     pub fn present_mode(&self) -> wgpu::PresentMode {

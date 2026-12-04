@@ -1,26 +1,14 @@
-//! Lightweight always-available CPU span profiler with optional `tracy-client` and `puffin` forwarding.
+//! Lightweight always-available CPU span profiler.
 //!
-//! - On default builds (`profile-tracy` and `profile-puffin` disabled), `profile_scope!` and
-//!   `profile_function!` record zero-allocation-per-thread-name `std::time::Instant` spans into
-//!   a bounded 64-frame ring buffer (`MAX_SPANS_PER_FRAME = 2048`), keeping memory bounded even
-//!   under high-frame-count bursts.
-//! - When `feature = "profile-tracy"` is enabled, scopes also emit Tracy zones (`tracy_client::span!`).
-//! - When `feature = "profile-puffin"` is enabled, scopes also emit Puffin scopes and frames can
-//!   be extracted from `puffin::GlobalProfiler` via an installed `FrameSink`.
+//! `profile_scope!` and `profile_function!` record `std::time::Instant` spans into
+//! a bounded 64-frame ring buffer (`MAX_SPANS_PER_FRAME = 2048`), keeping memory
+//! bounded even under high-frame-count bursts.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::Instant;
-
-#[cfg(feature = "profile-puffin")]
-#[doc(hidden)]
-pub use puffin as __puffin;
-
-#[cfg(feature = "profile-tracy")]
-#[doc(hidden)]
-pub use tracy_client as __tracy_client;
 
 pub const MAX_BUFFERED_FRAMES: usize = 64;
 pub const MAX_SPANS_PER_FRAME: usize = 2048;
@@ -87,10 +75,6 @@ struct ProfilerState {
     open_frame_start: Instant,
     open_frame_spans: Vec<SpanRecord>,
     frames: VecDeque<FrameProfileRecord>,
-    #[cfg(feature = "profile-puffin")]
-    puffin_frames: VecDeque<FrameProfileRecord>,
-    #[cfg(feature = "profile-puffin")]
-    puffin_scopes: puffin::ScopeCollection,
 }
 
 impl ProfilerState {
@@ -104,10 +88,6 @@ impl ProfilerState {
             open_frame_start: now,
             open_frame_spans: Vec::with_capacity(128),
             frames: VecDeque::with_capacity(MAX_BUFFERED_FRAMES),
-            #[cfg(feature = "profile-puffin")]
-            puffin_frames: VecDeque::with_capacity(MAX_BUFFERED_FRAMES),
-            #[cfg(feature = "profile-puffin")]
-            puffin_scopes: puffin::ScopeCollection::default(),
         }
     }
 }
@@ -118,12 +98,12 @@ fn state() -> &'static Mutex<ProfilerState> {
 
 #[inline]
 pub fn is_tracy_enabled() -> bool {
-    cfg!(feature = "profile-tracy")
+    false
 }
 
 #[inline]
 pub fn is_puffin_enabled() -> bool {
-    cfg!(feature = "profile-puffin")
+    false
 }
 
 #[inline]
@@ -135,166 +115,15 @@ pub fn sanitize_nonneg_f64(v: f64) -> f64 {
     }
 }
 
-/// Initialize profiler backends (idempotent). When `profile-puffin` is enabled, turns Puffin
-/// scopes on and registers a `GlobalProfiler` frame sink to capture decoded Puffin scope trees.
+/// Initialize profiler state (idempotent).
 pub fn init() {
     PROFILER_INIT.call_once(|| {
         let _ = state();
-        #[cfg(feature = "profile-puffin")]
-        {
-            puffin::set_scopes_on(true);
-            puffin::GlobalProfiler::lock().add_sink(Box::new(|frame| {
-                ingest_puffin_frame(frame);
-            }));
-        }
     });
 }
 
-#[cfg(feature = "profile-puffin")]
-fn ingest_puffin_frame(frame: Arc<puffin::FrameData>) {
-    let unpacked = match frame.unpacked() {
-        Ok(u) => u,
-        Err(never) => match never {},
-    };
-    let Ok(mut st) = state().lock() else {
-        return;
-    };
-    for delta in &frame.scope_delta {
-        st.puffin_scopes.insert(delta.clone());
-    }
-    let meta = unpacked.meta;
-    let frame_min_ns = meta.range_ns.0;
-    let duration_ns = (meta.range_ns.1 - meta.range_ns.0).max(0) as u64;
-    let cpu_ms = sanitize_nonneg_f64(duration_ns as f64 / 1_000_000.0);
-
-    let mut spans = Vec::with_capacity(meta.num_scopes.min(MAX_SPANS_PER_FRAME));
-    for (t_idx, (tinfo, sinfo)) in unpacked.thread_streams.iter().enumerate() {
-        let thread_id = (t_idx as u64) + 1;
-        let thread_name: Arc<str> = Arc::from(if tinfo.name.is_empty() {
-            "worker"
-        } else {
-            tinfo.name.as_str()
-        });
-        collect_puffin_stream_scopes(
-            &st.puffin_scopes,
-            &sinfo.stream,
-            None,
-            0,
-            None,
-            frame_min_ns,
-            thread_id,
-            &thread_name,
-            &mut spans,
-        );
-    }
-
-    if st.puffin_frames.len() >= MAX_BUFFERED_FRAMES {
-        st.puffin_frames.pop_front();
-    }
-    st.puffin_frames.push_back(FrameProfileRecord {
-        frame_index: meta.frame_index.saturating_add(1),
-        cpu_ms,
-        gpu_ms: 0.0,
-        spans,
-        from_puffin: true,
-    });
-}
-
-#[cfg(feature = "profile-puffin")]
-#[allow(clippy::too_many_arguments)]
-fn collect_puffin_stream_scopes(
-    collection: &puffin::ScopeCollection,
-    stream: &puffin::Stream,
-    offset: Option<(u64, u64)>,
-    depth: u16,
-    parent_seq_id: Option<u64>,
-    frame_min_ns: i64,
-    thread_id: u64,
-    thread_name: &Arc<str>,
-    out: &mut Vec<SpanRecord>,
-) {
-    if out.len() >= MAX_SPANS_PER_FRAME {
-        return;
-    }
-    let reader = match offset {
-        Some((begin, end)) => {
-            let Ok(r) = puffin::Reader::with_offset(stream, begin) else {
-                return;
-            };
-            let mut list = Vec::new();
-            for item in r {
-                let Ok(scope) = item else {
-                    break;
-                };
-                let next_pos = scope.next_sibling_position;
-                list.push(scope);
-                if next_pos >= end {
-                    break;
-                }
-            }
-            list
-        }
-        None => {
-            let Ok(list) = puffin::Reader::from_start(stream).read_top_scopes() else {
-                return;
-            };
-            list
-        }
-    };
-
-    for scope in reader {
-        if out.len() >= MAX_SPANS_PER_FRAME {
-            break;
-        }
-        let seq_id = NEXT_SPAN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let name = collection
-            .fetch_by_id(&scope.id)
-            .map(|d| d.name().to_string())
-            .unwrap_or_else(|| format!("scope_{}", scope.id.0));
-        let start_ns = (scope.record.start_ns - frame_min_ns).max(0) as u64;
-        let duration_ns = scope.record.duration_ns.max(0) as u64;
-        out.push(SpanRecord {
-            seq_id,
-            parent_seq_id,
-            name,
-            category: "puffin",
-            start_ns,
-            duration_ns,
-            depth,
-            thread_id,
-            thread_name: thread_name.clone(),
-        });
-        if scope.child_begin_position < scope.child_end_position {
-            collect_puffin_stream_scopes(
-                collection,
-                stream,
-                Some((scope.child_begin_position, scope.child_end_position)),
-                depth.saturating_add(1),
-                Some(seq_id),
-                frame_min_ns,
-                thread_id,
-                thread_name,
-                out,
-            );
-        }
-    }
-}
-
-/// Emit backend frame mark (`tracy_client::frame_mark` / `puffin::GlobalProfiler::new_frame`).
-pub fn emit_backend_frame_mark() {
-    #[cfg(feature = "profile-tracy")]
-    {
-        if tracy_client::Client::is_running() {
-            tracy_client::frame_mark();
-        }
-    }
-    #[cfg(feature = "profile-puffin")]
-    {
-        if puffin::are_scopes_on() {
-            puffin::GlobalProfiler::lock().new_frame();
-        }
-    }
-}
+/// Emit backend frame mark (no-op in pure `aether-scene`).
+pub fn emit_backend_frame_mark() {}
 
 /// Begin an explicit host-level frame capture. Nested calls on the same thread are reference-counted.
 pub fn begin_host_frame() {
@@ -506,35 +335,8 @@ pub fn snapshot_frame(requested_frame: Option<u64>) -> FrameProfileRecord {
         st.frames.back().cloned()
     };
 
-    #[cfg(feature = "profile-puffin")]
-    if let Some(mut rec) = selected {
-        if let Some(puf) = st
-            .puffin_frames
-            .back()
-            .filter(|pf| !pf.spans.is_empty())
-        {
-            if rec.spans.is_empty() {
-                rec.spans = puf.spans.clone();
-                rec.from_puffin = true;
-            }
-        }
-        return rec;
-    }
-
-    #[cfg(not(feature = "profile-puffin"))]
     if let Some(rec) = selected {
         return rec;
-    }
-
-    #[cfg(feature = "profile-puffin")]
-    if let Some(puf) = st.puffin_frames.back() {
-        return FrameProfileRecord {
-            frame_index: st.frame_counter.max(puf.frame_index),
-            cpu_ms: puf.cpu_ms,
-            gpu_ms: puf.gpu_ms,
-            spans: puf.spans.clone(),
-            from_puffin: true,
-        };
     }
 
     FrameProfileRecord {
@@ -546,44 +348,7 @@ pub fn snapshot_frame(requested_frame: Option<u64>) -> FrameProfileRecord {
     }
 }
 
-#[cfg(feature = "profile-tracy")]
-#[macro_export]
-#[doc(hidden)]
-macro_rules! __aether_tracy_span {
-    ($name:expr) => {{
-        let loc = $crate::profiler::__tracy_client::span_location!($name);
-        $crate::profiler::__tracy_client::Client::running().map(|c| c.span(loc, 0))
-    }};
-}
-
-#[cfg(not(feature = "profile-tracy"))]
-#[macro_export]
-#[doc(hidden)]
-macro_rules! __aether_tracy_span {
-    ($name:expr) => {
-        ()
-    };
-}
-
-#[cfg(feature = "profile-puffin")]
-#[macro_export]
-#[doc(hidden)]
-macro_rules! __aether_puffin_scope {
-    ($name:expr) => {
-        $crate::profiler::__puffin::profile_scope_custom!($name)
-    };
-}
-
-#[cfg(not(feature = "profile-puffin"))]
-#[macro_export]
-#[doc(hidden)]
-macro_rules! __aether_puffin_scope {
-    ($name:expr) => {
-        ()
-    };
-}
-
-/// Record a named profiling scope in Aether's CPU span ring buffer and (when enabled) Tracy & Puffin.
+/// Record a named profiling scope in Aether's CPU span ring buffer.
 #[macro_export]
 macro_rules! profile_scope {
     ($name:expr) => {
@@ -591,8 +356,6 @@ macro_rules! profile_scope {
     };
     ($name:expr, $category:expr) => {
         let _aether_prof_guard = $crate::profiler::enter_scope($name, $category);
-        let _aether_tracy_span = $crate::__aether_tracy_span!($name);
-        let _aether_puffin_span = $crate::__aether_puffin_scope!($name);
     };
 }
 
@@ -607,7 +370,7 @@ macro_rules! profile_function {
     };
 }
 
-/// Emit a frame boundary mark to active profiler backends (Tracy / Puffin).
+/// Emit a frame boundary mark.
 #[macro_export]
 macro_rules! profile_frame_mark {
     () => {

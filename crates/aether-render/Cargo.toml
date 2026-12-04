@@ -14,11 +14,11 @@ nvidia-dlss = ["dep:cc"]
 nvidia-dlss-framegen = ["dep:cc"]
 intel-xess = ["dep:cc"]
 intel-xess-framegen = ["dep:cc"]
-profile-tracy = ["dep:tracy-client", "aether-core/profile-tracy"]
-profile-puffin = ["dep:puffin", "aether-core/profile-puffin"]
+profile-tracy = []
+profile-puffin = []
 
 [dependencies]
-aether-core.workspace = true
+aether-scene.workspace = true
 ash = { version = "0.38", default-features = false }
 bytemuck = { workspace = true, features = ["derive"] }
 chacha20poly1305 = { version = "0.11", features = ["zeroize"] }
@@ -27,10 +27,8 @@ half = "2"
 meshopt.workspace = true
 naga = { version = "30.0.2", features = ["wgsl-in", "spv-out", "hlsl-out"] }
 pollster.workspace = true
-puffin = { version = "0.19.1", optional = true }
 rayon.workspace = true
 serde_json.workspace = true
-tracy-client = { version = "0.19.1", optional = true }
 wgpu.workspace = true
 zeroize = "1.9"
 
