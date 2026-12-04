@@ -423,6 +423,19 @@ impl BindlessCpuMirror {
     pub fn visible_counts(&self) -> (u32, u32) {
         (self.entity_count, self.triangle_count)
     }
+
+    pub fn update_entity_visibility(&mut self, was_visible: bool, now_visible: bool, tris: u32) {
+        if was_visible == now_visible {
+            return;
+        }
+        if now_visible {
+            self.entity_count = self.entity_count.saturating_add(1);
+            self.triangle_count = self.triangle_count.saturating_add(tris);
+        } else {
+            self.entity_count = self.entity_count.saturating_sub(1);
+            self.triangle_count = self.triangle_count.saturating_sub(tris);
+        }
+    }
 }
 
 struct BindlessPipelines {
@@ -470,6 +483,7 @@ pub(crate) struct BindlessSceneGpu {
     water_mesh_ranges: HashMap<RenderEntityId, MeshSlotRange>,
 
     last_entity_ids: Vec<RenderEntityId>,
+    entity_slot_map: HashMap<RenderEntityId, usize>,
     entity_generations: HashMap<RenderEntityId, u64>,
     entity_prev_models: HashMap<RenderEntityId, [[f32; 4]; 4]>,
     entity_gpu_prev_models: HashMap<RenderEntityId, [[f32; 4]; 4]>,
@@ -684,6 +698,7 @@ impl BindlessSceneGpu {
             mesh_slots: HashMap::new(),
             water_mesh_ranges: HashMap::new(),
             last_entity_ids: Vec::new(),
+            entity_slot_map: HashMap::new(),
             entity_generations: HashMap::new(),
             entity_prev_models: HashMap::new(),
             entity_gpu_prev_models: HashMap::new(),
@@ -1431,6 +1446,7 @@ impl BindlessSceneGpu {
             bind_group_dirty = true;
             // Force rewrite all entity slots into new buffers
             self.last_entity_ids.clear();
+            self.entity_slot_map.clear();
         }
 
         let same_entity_order = !rebuilt_geometry
@@ -1600,6 +1616,7 @@ impl BindlessSceneGpu {
             self.fallback_instances_scratch.clear();
             self.fallback_prior_scratch.clear();
             self.last_entity_ids.clear();
+            self.entity_slot_map.clear();
 
             for (slot_idx, ent) in snapshot.entities.iter().enumerate() {
                 let slot = slot_idx as u32;
@@ -1683,6 +1700,7 @@ impl BindlessSceneGpu {
                     bounds_center,
                     bounds_radius,
                 });
+                self.entity_slot_map.insert(ent.id, slot_idx);
                 self.last_entity_ids.push(ent.id);
                 self.entity_generations.insert(ent.id, ent.generation);
                 self.entity_prev_models.insert(ent.id, ent.transform);
@@ -1779,6 +1797,81 @@ impl BindlessSceneGpu {
             uploaded_textures,
             rebuilt_geometry,
         })
+    }
+
+    /// Update a single entity's world transform and visibility in place without
+    /// rebuilding static geometry or scanning the scene snapshot.
+    pub fn update_entity_transform(
+        &mut self,
+        queue: &wgpu::Queue,
+        entity_id: RenderEntityId,
+        transform: [[f32; 4]; 4],
+        visible: bool,
+        hidden: bool,
+    ) -> bool {
+        let Some(&slot_idx) = self.entity_slot_map.get(&entity_id) else {
+            return false;
+        };
+        let Some(draw) = self.draws.get_mut(slot_idx) else {
+            return false;
+        };
+        let slot = draw.instance_slot;
+        let mat_slot = draw.material_slot;
+        let (prev_model, history_valid) =
+            if let Some(&prev) = self.entity_prev_models.get(&entity_id) {
+                (prev, 1u32)
+            } else {
+                (transform, 0u32)
+            };
+        let lo = entity_id as u32;
+        let hi = (entity_id >> 32) as u32;
+        let gpu_inst = BindlessInstanceGpu {
+            model: transform,
+            prev_model,
+            entity_lo_hi_mat_flags: [lo, hi, mat_slot, history_valid],
+            emission_pad: [0.0; 4],
+        };
+        let byte_off = u64::from(slot) * std::mem::size_of::<BindlessInstanceGpu>() as u64;
+        queue.write_buffer(&self.instances_buf, byte_off, bytes_of(&gpu_inst));
+
+        if !self.hardware_bindless {
+            let (mat_base, mat_emissive, mat_metallic, mat_roughness) = self
+                .material_slots
+                .values()
+                .find(|m| m.slot == mat_slot)
+                .map_or(([1.0; 3], [0.0; 3], 0.0, 0.5), |m| {
+                    (
+                        m.base_color_factor,
+                        m.emissive_factor,
+                        m.metallic,
+                        m.roughness,
+                    )
+                });
+            let fb_inst = InstanceGpu {
+                model: transform,
+                albedo_metallic: [mat_base[0], mat_base[1], mat_base[2], mat_metallic],
+                roughness_pad: [
+                    mat_roughness,
+                    mat_emissive[0],
+                    mat_emissive[1],
+                    mat_emissive[2],
+                ],
+            };
+            let fb_off = u64::from(slot) * std::mem::size_of::<InstanceGpu>() as u64;
+            queue.write_buffer(&self.fallback_instance_buf, fb_off, bytes_of(&fb_inst));
+            let fb_prior = FallbackPriorInstance {
+                model: prev_model,
+                valid: if history_valid != 0 { 1.0 } else { 0.0 },
+            };
+            let fp_off = u64::from(slot) * std::mem::size_of::<FallbackPriorInstance>() as u64;
+            queue.write_buffer(&self.fallback_prior_buf, fp_off, bytes_of(&fb_prior));
+        }
+
+        draw.transform = transform;
+        draw.visible = visible && !hidden;
+        self.entity_prev_models.insert(entity_id, transform);
+        self.entity_gpu_prev_models.insert(entity_id, prev_model);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -56,14 +56,12 @@ mod rt;
 mod rt_engine;
 pub mod rt_reflections;
 pub mod rtao;
-pub mod scene_runtime;
 pub mod skinning_rt;
 pub mod substrate;
 mod surface;
 mod taa;
 mod temporal;
 pub mod terrain;
-pub mod text;
 mod texture;
 pub mod upscaler;
 pub mod visbuffer;
@@ -80,8 +78,6 @@ pub use bindless::{
     RenderMaterialHandle, RenderMeshAsset, RenderMeshHandle, RenderSceneSnapshot,
     RenderTextureAsset, RenderTextureHandle, RenderWaterVolumeDesc, RenderWeatherDesc,
 };
-pub use scene_runtime::{build_primitive_mesh, build_terrain_mesh, SceneBridge, BUILTIN_PRIMITIVES};
-pub use text::{glyph_bitmap, has_glyph, HudCanvas, GLYPH_HEIGHT, GLYPH_WIDTH};
 pub use gizmo::{ray_hit_axis, GizmoAxis, GizmoDrawState, GizmoMode};
 pub use asset_cook::{
     compress_rgb_f32_to_bc6h_ufloat, compress_rgba_f16_to_bc6h_ufloat, compress_rgba_to_bc1,
@@ -465,7 +461,6 @@ struct GpuState {
     bindless: Option<bindless::BindlessSceneGpu>,
     picking: Option<picking::PickingGpu>,
     gizmo: Option<gizmo::GizmoGpu>,
-    hud_overlay: Option<text::HudOverlayGpu>,
     diagnostic: Option<DiagnosticGpu>,
     visbuffer: Option<visbuffer::VisBufferPass>,
     vtex: Option<vtex::VTexGpu>,
@@ -541,6 +536,8 @@ pub struct Renderer {
     transparent_draws: Vec<OitGlassDraw>,
     gpu_particle_cfg: Option<GpuParticleConfig>,
     phase2_time_s: f32,
+    frame_dt_s: f32,
+    explicit_scene_time: Option<f32>,
     prev_view_proj_post: Option<glam::Mat4>,
     last_culled_draws: u32,
     taa_enabled: bool,
@@ -561,10 +558,6 @@ pub struct Renderer {
     snapshot_default_ground: bool,
     openxr_state: Option<OpenXrSessionState>,
     meshlet_streamer: meshlet::MeshletPageStreamer,
-    hud_overlay_active: bool,
-    hud_overlay_dirty: bool,
-    hud_overlay_size: (u32, u32),
-    hud_overlay_rgba: Vec<u8>,
     gpu: Option<GpuState>,
     /// Stub path keeps a CPU framebuffer so capture still works for agent verify.
     stub_rgba: Option<Vec<u8>>,
@@ -713,6 +706,8 @@ impl Renderer {
             transparent_draws: Vec::new(),
             gpu_particle_cfg: None,
             phase2_time_s: 0.0,
+            frame_dt_s: 1.0 / 60.0,
+            explicit_scene_time: None,
             prev_view_proj_post: None,
             last_culled_draws: 0,
             taa_enabled: false,
@@ -733,10 +728,6 @@ impl Renderer {
             snapshot_default_ground: false,
             openxr_state: None,
             meshlet_streamer: meshlet::MeshletPageStreamer::default(),
-            hud_overlay_active: false,
-            hud_overlay_dirty: false,
-            hud_overlay_size: (0, 0),
-            hud_overlay_rgba: Vec::new(),
             gpu: None,
             stub_rgba: Some(vec![0; n]),
         }
@@ -1776,6 +1767,8 @@ impl Renderer {
             transparent_draws: Vec::new(),
             gpu_particle_cfg: None,
             phase2_time_s: 0.0,
+            frame_dt_s: 1.0 / 60.0,
+            explicit_scene_time: None,
             prev_view_proj_post: None,
             last_culled_draws: 0,
             taa_enabled: false,
@@ -1796,10 +1789,6 @@ impl Renderer {
             snapshot_default_ground: false,
             openxr_state: None,
             meshlet_streamer: meshlet::MeshletPageStreamer::default(),
-            hud_overlay_active: false,
-            hud_overlay_dirty: false,
-            hud_overlay_size: (0, 0),
-            hud_overlay_rgba: Vec::new(),
             gpu: Some(GpuState {
                 device,
                 queue,
@@ -1884,7 +1873,6 @@ impl Renderer {
                 bindless: None,
                 picking: None,
                 gizmo: None,
-                hud_overlay: None,
                 diagnostic: None,
                 visbuffer: None,
                 vtex: None,
@@ -5048,27 +5036,82 @@ impl Renderer {
         }
     }
 
-    /// Upload an RGBA8 HUD overlay to composite over the final rendered image.
-    /// Reuses internal CPU storage across calls so per-frame updates avoid reallocation.
-    pub fn set_hud_overlay(&mut self, width: u32, height: u32, rgba: &[u8]) {
-        let expected = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if width == 0 || height == 0 || rgba.len() < expected {
-            self.clear_hud_overlay();
-            return;
-        }
-        self.hud_overlay_rgba.clear();
-        self.hud_overlay_rgba.extend_from_slice(&rgba[..expected]);
-        self.hud_overlay_size = (width, height);
-        self.hud_overlay_active = true;
-        self.hud_overlay_dirty = true;
+    /// Set the caller-supplied frame delta time in seconds for foliage wind,
+    /// GPU particles, and cinema post. Replaces the default 60 Hz step.
+    pub fn set_frame_dt(&mut self, dt_s: f32) {
+        self.frame_dt_s = if dt_s.is_finite() {
+            dt_s.clamp(0.0, 1.0)
+        } else {
+            1.0 / 60.0
+        };
     }
 
-    /// Disable and clear any active HUD overlay.
-    pub fn clear_hud_overlay(&mut self) {
-        self.hud_overlay_active = false;
-        self.hud_overlay_dirty = false;
+    /// Return the active frame delta time in seconds.
+    pub fn frame_dt(&self) -> f32 {
+        self.frame_dt_s
+    }
+
+    /// Set the explicit authoritative scene time in seconds (e.g. from ETAS event time)
+    /// for foliage wind and time-varying shaders instead of accumulating frame deltas.
+    pub fn set_scene_time(&mut self, time_s: f32) {
+        if time_s.is_finite() && time_s >= 0.0 {
+            self.phase2_time_s = time_s;
+            self.explicit_scene_time = Some(time_s);
+        }
+    }
+
+    /// Return the current scene animation time in seconds.
+    pub fn scene_time(&self) -> f32 {
+        self.phase2_time_s
+    }
+
+    /// Update a single entity's world transform and visibility in place without
+    /// cloning or re-syncing static scene meshes, materials, or textures.
+    pub fn update_entity_transform(
+        &mut self,
+        entity_id: RenderEntityId,
+        transform: [[f32; 4]; 4],
+        visible: bool,
+    ) -> bool {
+        let mut updated_cache = false;
+        let mut was_visible = false;
+        let mut mesh_tris = 0u32;
+        if let Some(snap) = self.last_snapshot.as_mut() {
+            if let Some(ent) = snap.entities.iter_mut().find(|e| e.id == entity_id) {
+                was_visible = ent.visible;
+                let mesh_handle = ent.mesh;
+                ent.prev_transform = Some(ent.transform);
+                ent.transform = transform;
+                ent.visible = visible;
+                ent.generation = ent.generation.saturating_add(1);
+                updated_cache = true;
+                if let Some(m) = snap.meshes.iter().find(|m| m.handle == mesh_handle) {
+                    mesh_tris = (m.indices.len() / 3) as u32;
+                }
+            }
+        }
+        if !updated_cache {
+            return false;
+        }
+        self.pick_dirty = true;
+        if self.backend == RenderBackend::Stub {
+            self.bindless_cpu
+                .update_entity_visibility(was_visible, visible, mesh_tris);
+            return true;
+        }
+        let hidden = self.entity_material_graphs.contains_key(&entity_id);
+        if let Some(gpu) = self.gpu.as_mut() {
+            if let Some(bindless) = gpu.bindless.as_mut() {
+                return bindless.update_entity_transform(
+                    &gpu.queue,
+                    entity_id,
+                    transform,
+                    visible,
+                    hidden,
+                );
+            }
+        }
+        false
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -5389,16 +5432,11 @@ impl Renderer {
                 RenderBackend::Stub => {
                     if let Some(buf) = self.stub_rgba.as_mut() {
                         fill_rgba(buf, self.clear);
-                        if self.hud_overlay_active {
-                            text::composite_rgba_over(
-                                buf,
-                                self.width,
-                                self.height,
-                                &self.hud_overlay_rgba,
-                                self.hud_overlay_size.0,
-                                self.hud_overlay_size.1,
-                            );
-                        }
+                    }
+                    if let Some(t) = self.explicit_scene_time {
+                        self.phase2_time_s = t;
+                    } else {
+                        self.phase2_time_s += self.frame_dt_s;
                     }
                     FrameStats {
                         backend: RenderBackend::Stub,
@@ -6693,7 +6731,11 @@ impl Renderer {
 
         // Terrain Clipmap + GPU-Instanced Wind Foliage (0.00 ms when both are None).
         if gpu.terrain.is_some() || gpu.foliage.is_some() {
-            self.phase2_time_s += 1.0 / 60.0;
+            if let Some(t) = self.explicit_scene_time {
+                self.phase2_time_s = t;
+            } else {
+                self.phase2_time_s += self.frame_dt_s;
+            }
             let load_target = |view| {
                 Some(wgpu::RenderPassColorAttachment {
                     view,
@@ -7175,7 +7217,7 @@ impl Renderer {
                 eye,
                 glam::Vec3::from_array(self.camera.target),
                 glam::Vec3::from_array(self.camera.up),
-                1.0 / 60.0,
+                self.frame_dt_s,
                 &gpu.pbr.depth_view,
                 hdr_target,
                 srgb_target,
@@ -7438,7 +7480,7 @@ impl Renderer {
                     Some(&gpu.pbr.depth_view),
                     Some(&temporal.motion_view),
                     [self.camera.znear, self.camera.zfar],
-                    1.0 / 60.0,
+                    self.frame_dt_s,
                 );
             }
         } else if draw_post {
@@ -7504,22 +7546,6 @@ impl Renderer {
                     eye.to_array(),
                     &gizmo_state,
                 );
-            }
-            if self.hud_overlay_active {
-                let hud = gpu
-                    .hud_overlay
-                    .get_or_insert_with(|| text::HudOverlayGpu::new(&gpu.device, gpu.output_format));
-                if self.hud_overlay_dirty {
-                    hud.upload(
-                        &gpu.device,
-                        &gpu.queue,
-                        self.hud_overlay_size.0,
-                        self.hud_overlay_size.1,
-                        &self.hud_overlay_rgba,
-                    );
-                    self.hud_overlay_dirty = false;
-                }
-                hud.draw(&mut encoder, output_view.unwrap_or(&gpu.view));
             }
         }
 
@@ -20034,16 +20060,20 @@ mod tests {
     #[test]
     fn snapshot_sync_reuses_unchanged_static_meshes_and_textures() {
         let mut r = Renderer::stub(128, 96);
-        let (verts, idxs, uvs, tans) = build_primitive_mesh("primitive:capsule");
+        let verts = vec![
+            Vertex { position: [0.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0] },
+            Vertex { position: [1.0, 0.0, 0.0], normal: [0.0, 1.0, 0.0] },
+            Vertex { position: [0.0, 0.0, 1.0], normal: [0.0, 1.0, 0.0] },
+        ];
         let tex_rgba = vec![200u8; 32 * 32 * 4];
         let mut snap = RenderSceneSnapshot {
             scene_generation: 1,
             meshes: vec![RenderMeshAsset {
                 handle: RenderMeshHandle(1),
                 vertices: verts,
-                indices: idxs,
-                texcoords: uvs,
-                tangents: tans,
+                indices: vec![0, 1, 2],
+                texcoords: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                tangents: vec![[1.0, 0.0, 0.0, 1.0]; 3],
                 emission: [0.0; 3],
                 generation: 1,
             }],
@@ -20103,7 +20133,6 @@ mod tests {
         assert_eq!(second.uploaded_textures, 0);
         assert_eq!(second.updated_entities, 1);
 
-        // Cached static buffers must not have been reallocated/cloned.
         assert_eq!(
             r.last_snapshot.as_ref().expect("cached").meshes[0]
                 .vertices
@@ -20119,31 +20148,73 @@ mod tests {
     }
 
     #[test]
-    fn resize_preserves_backend_and_hud_overlay_composites_unicode() {
+    fn update_entity_transform_updates_in_place_without_rebuild() {
+        let mut r = pollster::block_on(Renderer::open(96, 64, false));
+        let snap = RenderSceneSnapshot {
+            scene_generation: 1,
+            meshes: vec![RenderMeshAsset {
+                handle: RenderMeshHandle(1),
+                vertices: vec![
+                    Vertex { position: [-0.5, 0.0, -0.5], normal: [0.0, 1.0, 0.0] },
+                    Vertex { position: [0.5, 0.0, -0.5], normal: [0.0, 1.0, 0.0] },
+                    Vertex { position: [0.0, 0.0, 0.5], normal: [0.0, 1.0, 0.0] },
+                ],
+                indices: vec![0, 1, 2],
+                texcoords: vec![[0.0, 0.0]; 3],
+                tangents: vec![[1.0, 0.0, 0.0, 1.0]; 3],
+                emission: [0.0; 3],
+                generation: 1,
+            }],
+            materials: vec![RenderMaterialDesc {
+                handle: RenderMaterialHandle(1),
+                generation: 1,
+                ..Default::default()
+            }],
+            entities: vec![RenderEntityDesc {
+                id: 42,
+                transform: glam::Mat4::IDENTITY.to_cols_array_2d(),
+                prev_transform: None,
+                mesh: RenderMeshHandle(1),
+                material: RenderMaterialHandle(1),
+                visible: true,
+                cast_shadows: true,
+                generation: 1,
+            }],
+            ..Default::default()
+        };
+        let first = r.try_sync_scene_snapshot(&snap).expect("initial sync");
+        assert!(first.rebuilt_geometry);
+
+        let moved = glam::Mat4::from_translation(glam::Vec3::new(4.0, 1.5, -3.0)).to_cols_array_2d();
+        assert!(r.update_entity_transform(42, moved, true));
+        assert!(!r.update_entity_transform(999, moved, true));
+        assert_eq!(
+            r.last_snapshot.as_ref().expect("cached").entities[0].transform,
+            moved
+        );
+        let _ = r.frame();
+    }
+
+    #[test]
+    fn caller_frame_dt_and_scene_time_override_60hz_step() {
+        let mut r = Renderer::stub(64, 64);
+        let dt_144 = 1.0 / 144.0;
+        r.set_frame_dt(dt_144);
+        assert!((r.frame_dt() - dt_144).abs() < 1e-6);
+        r.frame();
+        assert!((r.scene_time() - dt_144).abs() < 1e-5);
+        r.set_scene_time(12.5);
+        r.frame();
+        assert!((r.scene_time() - 12.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn resize_preserves_backend_and_dimensions() {
         let mut r = Renderer::stub(120, 60);
-        r.set_clear(ClearColor {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 1.0,
-        });
         r.resize(160, 80);
         assert_eq!(r.backend(), RenderBackend::Stub);
         assert_eq!(r.size(), (160, 80));
 
-        let mut hud = HudCanvas::new(160, 80);
-        hud.draw_text(4, 4, 1, "Astria — Kiln · 72%", [255, 220, 120, 255]);
-        r.set_hud_overlay(hud.width(), hud.height(), hud.as_rgba());
-        r.frame();
-        let px = pollster::block_on(r.capture_rgba()).expect("stub capture");
-        assert_eq!(px.len(), 160 * 80 * 4);
-        let lit = px
-            .chunks_exact(4)
-            .filter(|c| c[0] > 200 && c[1] > 180)
-            .count();
-        assert!(lit > 30, "expected HUD text pixels in stub capture, got {lit}");
-
-        // Also test real GPU resize if an adapter (e.g. lavapipe) is available.
         let mut gpu_r = pollster::block_on(Renderer::open(96, 64, false));
         let initial_backend = gpu_r.backend();
         gpu_r.resize(144, 88);
@@ -20153,7 +20224,6 @@ mod tests {
             "resize must never downgrade Wgpu backend to Stub"
         );
         assert_eq!(gpu_r.size(), (144, 88));
-        gpu_r.set_hud_overlay(hud.width(), hud.height(), hud.as_rgba());
         let _ = gpu_r.frame();
     }
 }

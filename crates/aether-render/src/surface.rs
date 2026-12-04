@@ -327,14 +327,81 @@ impl<'window> SurfaceRenderer<'window> {
         self.configure()
     }
 
-    /// Upload an RGBA8 HUD overlay to composite over the presented surface frame.
-    pub fn set_hud_overlay(&mut self, width: u32, height: u32, rgba: &[u8]) {
-        self.renderer.set_hud_overlay(width, height, rgba);
+    /// Set the caller-supplied frame delta time in seconds for foliage wind,
+    /// GPU particles, and cinema post.
+    pub fn set_frame_dt(&mut self, dt_s: f32) {
+        self.renderer.set_frame_dt(dt_s);
     }
 
-    /// Clear any active HUD overlay.
-    pub fn clear_hud_overlay(&mut self) {
-        self.renderer.clear_hud_overlay();
+    /// Set the explicit authoritative scene animation time in seconds.
+    pub fn set_scene_time(&mut self, time_s: f32) {
+        self.renderer.set_scene_time(time_s);
+    }
+
+    /// Upload or clear the heightfield terrain mesh.
+    pub fn set_terrain(&mut self, terrain: Option<&crate::terrain::TerrainSystem>) {
+        self.renderer.set_terrain(terrain);
+    }
+
+    /// Upload or clear GPU-instanced wind-swaying foliage.
+    pub fn set_foliage(&mut self, instances: &[crate::terrain::FoliageInstance]) {
+        self.renderer.set_foliage(instances);
+    }
+
+    /// Configure volumetric clouds.
+    pub fn set_volumetric_clouds(&mut self, config: crate::VolumetricCloudsConfig) {
+        self.renderer.set_volumetric_clouds(config);
+    }
+
+    /// Sync a scene snapshot (reusing unchanged static meshes and textures).
+    pub fn try_sync_scene_snapshot(
+        &mut self,
+        snapshot: &crate::RenderSceneSnapshot,
+    ) -> Result<crate::BindlessSyncStats, RenderError> {
+        self.renderer.try_sync_scene_snapshot(snapshot)
+    }
+
+    /// Update a single entity's world transform and visibility in place.
+    pub fn update_entity_transform(
+        &mut self,
+        entity_id: crate::RenderEntityId,
+        transform: [[f32; 4]; 4],
+        visible: bool,
+    ) -> bool {
+        self.renderer
+            .update_entity_transform(entity_id, transform, visible)
+    }
+
+    /// Register a skinned character mesh for GPU compute skinning.
+    pub fn register_skinned_mesh(
+        &mut self,
+        desc: &crate::skinning_rt::SkinnedMeshDesc,
+    ) -> Result<crate::skinning_rt::SkinnedMeshHandle, RenderError> {
+        self.renderer.register_skinned_mesh(desc)
+    }
+
+    /// Unregister a previously registered skinned character mesh.
+    pub fn unregister_skinned_mesh(&mut self, entity_id: u64) -> bool {
+        self.renderer.unregister_skinned_mesh(entity_id)
+    }
+
+    /// Upload per-frame bone matrices and morph weights for a skinned character.
+    pub fn upload_skinning_frame(
+        &mut self,
+        upload: &crate::skinning_rt::SkinningUpload,
+    ) -> Result<crate::skinning_rt::SkinningStats, RenderError> {
+        self.renderer.upload_skinning_frame(upload)
+    }
+
+    /// Slice-based convenience wrapper for `upload_skinning_frame`.
+    pub fn upload_skinning_frame_slices(
+        &mut self,
+        entity_id: u64,
+        bones: &[[[f32; 4]; 4]],
+        morph_weights: &[f32; crate::skinning_rt::MAX_ARKIT_MORPHS],
+    ) -> Result<crate::skinning_rt::SkinningStats, RenderError> {
+        self.renderer
+            .upload_skinning_frame_slices(entity_id, bones, morph_weights)
     }
 
     pub fn present_mode(&self) -> wgpu::PresentMode {

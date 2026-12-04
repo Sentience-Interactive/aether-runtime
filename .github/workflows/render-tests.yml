@@ -1,0 +1,38 @@
+name: Render Tests (Lavapipe)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  render-tests:
+    name: aether-scene & aether-render (Ubuntu + lavapipe)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Install Mesa lavapipe software Vulkan driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Test aether-scene
+        run: |
+          cargo clippy -p aether-scene --all-targets -- -D warnings
+          cargo test -p aether-scene
+      - name: Check and test aether-render on lavapipe
+        run: |
+          cargo check -p aether-render --all-targets
+          cargo test -p aether-render --lib -- \
+            snapshot_sync_reuses \
+            update_entity_transform \
+            caller_frame_dt \
+            resize_preserves_backend \
+            negotiate_present_mode \
+            terrain::tests \
+            skinning_rt::tests
